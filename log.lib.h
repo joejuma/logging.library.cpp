@@ -4,18 +4,47 @@
 	By Joseph Juma
 
 	## Version
-	v1.2.6
+	v1.2.7
 
 	## About
 	A single-header C++14 compatible logging library.
 
 	## To Do
-	-	Implement file-logger.
-	-	Create statically sized _logger for stack allocation rather than heap
-		allocation on everything(?)
+	-	Fix `_logMessage` method console branches (i.e.`LOG_LEVEL_EXPLICIT`)
+		so they prepend the correct severity string.
+
+	-	Improve `toCSV`, `toJSON` and `toXML` methods with format-specific
+		escapes and more robust serialization methods.
+
+	-	Add a function that checks if (1) a file exists, (2) a file is empty,
+		and update the logic for whether `toCSV` should write a header to
+		rely on that value instead of *just* whether the file exists.
+
+	-	Both of the `*RingFileLogger` classes don't handle file-writing
+		errors. So they will just keep going if a write fails, possibly
+		losing data. This needs to be further explored and fixed in a later
+		version.
 
 	## Notes
-	@placeholder
+	-	[Performance] To keep the various logging interfaces flexible, I had to
+		use virtual inheritance. This will cause acute runtime hits based on
+		pointer lookups during runtime casts to interfaces.
+
+	-	[Reminder] You **HAVE** to use dynamic_cast<T>(...) when casting from a
+		parent `Logger` class to a derived class ("down-casting") due to the
+		virtual inheritance. It's annoying, and I wish it could be avoided, but
+		it's the price to pay for modular interfaces and polymorphism.
+
+	-	[Note] By the end of 1.2.7 (multithread and file-logging update) I was
+		going cross-eyed. So, this is a warning: although tested, and
+		spot-checked, the code around file-loggers loses elegance in favor of
+		"just fucking work". Planning a refactoring once I've regained my
+		sanity.
+
+	-	[Warnings] Depending on your build system you're going to get warnings
+		for innocuous behavior. For example, the mutex-locks acquired during
+		several of the constructors will throw warnings in certain build sys
+		for being unused; but they're being used correctly.
 
 	## Copyright
 	Copyright 2024 to 2026, Joseph Juma. All rights reserved.
@@ -29,6 +58,14 @@
 #include <vector>
 #include <thread>
 #include <mutex>
+#include <sys/stat.h>
+
+#ifdef _WIN32
+#include <Windows.h>
+#else
+#include <dirent.h>
+#endif
+
 
 /* Macros */
 
@@ -96,7 +133,7 @@ namespace file
 				buffer = new char[length + 1];
 			}
 			// But if allocation fails,
-			catch (std::bad_alloc)
+			catch (const std::bad_alloc&)
 			{
 				// Close the file handle, and return an error.
 				file.close();
@@ -138,7 +175,7 @@ namespace file
 	};
 
 	// Output Functions
-	inline int8_t write(const char* path, const char* buffer, const uint64_t& length)
+	inline int8_t write(const char* path, const char* buffer, const uint64_t& length, bool append = false)
 	{
 		// Run some checks.
 		if (path == 0)
@@ -153,7 +190,7 @@ namespace file
 
 		// Try to open the file,
 		std::ofstream file;
-		file.open(path, std::ios::out | std::ios::binary | std::ios::ate);
+		file.open(path, std::ios::out | std::ios::binary | (append? std::ios::app : std::ios::ate));
 		if (file.is_open() && file.good())
 		{
 			// Write to the file,
@@ -162,6 +199,14 @@ namespace file
 
 			// Close the file handle, return success.
 			file.close();
+			
+			// If there was an error...
+			if (!file.good())
+			{
+				return -4;
+			};
+
+			// Otherwise, success!
 			return 0;
 		}
 		// Else, if the file failed to open,
@@ -172,9 +217,9 @@ namespace file
 			return -3; // Error opening file.
 		};
 	};
-	inline int8_t write(const std::string& path, const std::string& data)
+	inline int8_t write(const std::string& path, const std::string& data, bool append = false)
 	{
-		return write(path.c_str(), data.c_str(), data.length());
+		return write(path.c_str(), data.c_str(), data.length(), append);
 	};
 };
 #endif
@@ -271,8 +316,8 @@ struct RingBuffer
 	virtual ~RingBuffer() = default;
 
 	// Size Methods
-	virtual size_t size() const = 0;
-	virtual size_t capacity() const = 0;
+	virtual uint32_t size() const = 0;
+	virtual uint32_t capacity() const = 0;
 
 	// Access Operators
 	virtual T& operator[](const uint32_t i) = 0;
@@ -282,6 +327,10 @@ struct RingBuffer
 	virtual bool isAllocated() const = 0;
 	virtual bool isEmpty() const = 0;
 	virtual bool isFull() const = 0;
+
+	// Memory Management Methods
+	virtual int8_t allocateMemory(uint32_t allocationSize) = 0;
+	virtual int8_t freeMemory() = 0;
 
 	// Element Methods
 	virtual void pushFront(const T& _value) = 0;
@@ -352,7 +401,7 @@ struct SingleThreadRingBuffer : RingBuffer<T>
 				try
 				{
 					// Copy each element over.
-					for (size_t i = 0; i < _src.size(); i++)
+					for (uint32_t i = 0; i < _src.size(); i++)
 					{
 						(*this)[i] = _src[i];
 					};
@@ -360,7 +409,7 @@ struct SingleThreadRingBuffer : RingBuffer<T>
 					// Update the size.
 					this->length = _src.size();
 				}
-				catch (std::bad_alloc) // @note: if uncaught a bug can arise here.
+				catch (const std::bad_alloc&) // @note: if uncaught a bug can arise here.
 				{
 					this->freeMemory();
 					throw;
@@ -368,7 +417,7 @@ struct SingleThreadRingBuffer : RingBuffer<T>
 			};
 		};
 	};
-	SingleThreadRingBuffer(SingleThreadRingBuffer<T>&& _src) : SingleThreadRingBuffer()
+	SingleThreadRingBuffer(SingleThreadRingBuffer<T>&& _src) noexcept : SingleThreadRingBuffer()
 	{
 		this->elements = _src.elements;
 		this->head = _src.head;
@@ -392,7 +441,7 @@ struct SingleThreadRingBuffer : RingBuffer<T>
 	{
 		return this->copy(_src);
 	};
-	inline SingleThreadRingBuffer<T>& operator=(SingleThreadRingBuffer<T>&& _src)
+	inline SingleThreadRingBuffer<T>& operator=(SingleThreadRingBuffer<T>&& _src) noexcept
 	{
 		return this->move(std::move(_src));
 	};
@@ -425,7 +474,7 @@ struct SingleThreadRingBuffer : RingBuffer<T>
 				try
 				{
 					// Copy each element over.
-					for (size_t i = 0; i < _src.size(); i++)
+					for (uint32_t i = 0; i < _src.size(); i++)
 					{
 						(*this)[i] = _src[i];
 					};
@@ -433,7 +482,7 @@ struct SingleThreadRingBuffer : RingBuffer<T>
 					// Update the size.
 					this->length = _src.size();
 				}
-				catch (std::bad_alloc) // @note: if uncaught a bug can arise here.
+				catch (const std::bad_alloc&) // @note: if uncaught a bug can arise here.
 				{
 					this->freeMemory();
 					throw;
@@ -494,7 +543,7 @@ struct SingleThreadRingBuffer : RingBuffer<T>
 				// Success!
 				return 0;
 			}
-			catch (std::bad_alloc)
+			catch (const std::bad_alloc&)
 			{
 				return -2;
 			};
@@ -526,11 +575,11 @@ struct SingleThreadRingBuffer : RingBuffer<T>
 	}
 
 	// Size Methods
-	inline size_t size() const noexcept
+	inline uint32_t size() const noexcept
 	{
 		return length;
 	};
-	inline size_t capacity() const noexcept
+	inline uint32_t capacity() const noexcept
 	{
 		return allocated;
 	};
@@ -847,8 +896,9 @@ struct ThreadSafeRingBuffer : RingBuffer<T>
 		std::lock_guard<std::mutex> lock(_src.ringBufferMutex);
 		this->buffer.copy(_src.buffer);
 	};
-	ThreadSafeRingBuffer(ThreadSafeRingBuffer<T>&& _src) : ThreadSafeRingBuffer()
+	ThreadSafeRingBuffer(ThreadSafeRingBuffer<T>&& _src) noexcept : ThreadSafeRingBuffer()
 	{
+		// @note: This can except; both multithreading & move semantics together are annoying to design around.
 		std::lock_guard<std::mutex> lock(_src.ringBufferMutex);
 		this->buffer.move(std::move(_src.buffer));
 	};
@@ -860,8 +910,9 @@ struct ThreadSafeRingBuffer : RingBuffer<T>
 	{
 		return this->copy(_src);
 	};
-	inline ThreadSafeRingBuffer<T>& operator=(ThreadSafeRingBuffer<T>&& _src)
+	inline ThreadSafeRingBuffer<T>& operator=(ThreadSafeRingBuffer<T>&& _src) noexcept
 	{
+		// @note: This can except; both multithreading & move semantics together are annoying to design around.
 		return this->move(std::move(_src));
 	};
 
@@ -928,12 +979,12 @@ struct ThreadSafeRingBuffer : RingBuffer<T>
 	};
 
 	// Size Methods
-	inline size_t size() const
+	inline uint32_t size() const
 	{
 		std::lock_guard<std::mutex> lock(ringBufferMutex);
 		return this->buffer.size();
 	};
-	inline size_t capacity() const
+	inline uint32_t capacity() const
 	{
 		std::lock_guard<std::mutex> lock(ringBufferMutex);
 		return this->buffer.capacity();
@@ -1045,7 +1096,7 @@ namespace lg
 	// Version Constants
 	static const uint8_t	LOGGING_LIBRARY_VERSION_MAJOR = 1;
 	static const uint8_t	LOGGING_LIBRARY_VERSION_MINOR = 2;
-	static const uint16_t	LOGGING_LIBRARY_VERSION_PATCH = 6;
+	static const uint16_t	LOGGING_LIBRARY_VERSION_PATCH = 7;
 
 	/* Functions */
 
@@ -1068,7 +1119,7 @@ namespace lg
 		uint32_t version = 0x00000000;
 		version ^= get_logging_library_version_major();
 		version = (version << 8) ^ get_logging_library_version_minor();
-		version = (version << 8) ^ get_logging_library_version_patch();
+		version = (version << 16) ^ get_logging_library_version_patch();
 
 		return version;
 	};
@@ -1306,8 +1357,11 @@ namespace lg
 
 		/* Methods */
 
+		// Constructors & Destructor
+		virtual ~Logger() = default; // Here because of virtual inheritance.
+
 		// Metadata Methods
-		virtual size_t size() const = 0;
+		virtual uint32_t size() const = 0;
 
 		// Utility Methods
 		virtual void clear() = 0;
@@ -1329,7 +1383,7 @@ namespace lg
 		virtual std::string toJSON() const = 0;
 		virtual std::string toXML() const = 0;
 	};
-	struct GraduatedLogger : Logger
+	struct GraduatedLogger : virtual Logger
 	{
 		/*
 			# Graduated Logger (interface)
@@ -1341,9 +1395,33 @@ namespace lg
 
 		/* Methods */
 
+		// Constructors & Destructor
+		virtual ~GraduatedLogger() = default; // Here because of virtual inheritance.
+
 		// Logging Level Methods
 		virtual void setLoggingLevel(const uint8_t _level) = 0;
 		virtual uint8_t getLoggingLevel() const = 0;
+	};
+	struct FileLogger : virtual Logger
+	{
+		/*
+			# Filoe Logger (interface)
+
+			## About
+			An abstract interface for loggers which can write to an on-disk
+			file.
+		*/
+
+		/* Methods */
+
+		// Constructors & Destructor
+		virtual ~FileLogger() = default; // Here because of virtual inheritance.
+
+		// File Writing Methods
+		virtual int8_t writeToFile(const bool _flushAfterWriting = true) = 0;
+		virtual int8_t writeToFile(const char* _filepath, const bool _flushAfterWriting = true) = 0;
+		virtual int8_t writeToFile(const std::string& _filepath, const bool _flushAfterWriting = true) = 0;
+		virtual int8_t writeToFile(std::string&& _filepath, const bool _flushAfterWriting = true) = 0;
 	};
 
 	// Vector Based Logging Structures
@@ -1492,17 +1570,17 @@ namespace lg
 				this->loggingLevel = std::move(B.loggingLevel);
 				this->logs = std::move(B.logs);
 
-				this->loggingLevel = LoggingLevel::LOG_LEVEL_INVALID;
-				this->logs.clear();
+				B.loggingLevel = LoggingLevel::LOG_LEVEL_INVALID;
+				B.logs.clear();
 			};
 
 			return (*this);
 		};
 
 		// Metadata Methods
-		inline size_t size() const override
+		inline uint32_t size() const override
 		{
-			return this->logs.size();
+			return static_cast<uint32_t>(this->logs.size());
 		};
 
 		// Utility Methods
@@ -1558,9 +1636,13 @@ namespace lg
 		inline std::string toJSON() const override
 		{
 			std::string json = "[";
-			for (const LogMessage& _log : this->logs)
+			for (uint32_t i = 0; i < this->logs.size(); i++)
 			{
-				json += _log.toJSON() + ",";
+				json += this->logs[i].toJSON();
+				if ((i + 1) < this->logs.size())
+				{
+					json += ",";
+				};
 			};
 			json += ']';
 			return json;
@@ -1601,83 +1683,84 @@ namespace lg
 
 			-	[Reminder] Use this->loggerMutex to lock this entire structure
 				for multi-call logging.
+
+			-	[Reminder] The access operator[] doesn't lock the mutex. This
+				is to prevent accidental nested deadlock. So when accessing
+				this logger using that, remember to lock the mutex first.
 		*/
 
 		/* Elements */
-		mutable std::mutex logsMutex;			// Controls access to this->_logger
+		mutable std::mutex logsMutex;			// Controls access to this->logger
 		mutable std::mutex loggingLevelMutex;	// Controls access to this->loggingLevel
 		mutable std::mutex loggerMutex;			// Controls access to this logger
 
-		SingleThreadVectorLogger _logger;
+		SingleThreadVectorLogger logger;
 
 		/* Methods */
 
 		// Constructors & Destructor
-		ThreadSafeVectorLogger(const uint8_t _level = LoggingLevel::LOG_LEVEL_INTERNAL) : GraduatedLogger(), _logger(_level)
+		ThreadSafeVectorLogger(const uint8_t _level = LoggingLevel::LOG_LEVEL_INTERNAL) : GraduatedLogger(), logger(_level)
 		{};
-		
-		ThreadSafeVectorLogger(const ThreadSafeVectorLogger& _src, const std::lock_guard<std::mutex>& _guard) : GraduatedLogger(), _logger(_src._logger)
+		ThreadSafeVectorLogger(const ThreadSafeVectorLogger& _src) : GraduatedLogger(), logger()
 		{
-			/*
-				@note
-				This is used to do cross-thread safe copying. It works by
-				passing in a guard on src.logsMutex which is kept in
-				scope during the various constructor calls.
-			*/
+			std::lock_guard<std::mutex> logsLock(_src.logsMutex);
+			std::lock_guard<std::mutex> loggingLevelLock(_src.loggingLevelMutex);
+
+			this->logger = _src.logger;
 		};
-		ThreadSafeVectorLogger(const ThreadSafeVectorLogger& _src) : ThreadSafeVectorLogger(_src, std::lock_guard<std::mutex>(_src.logsMutex))
-		{};
-		
-		ThreadSafeVectorLogger(ThreadSafeVectorLogger&& _src, const std::lock_guard<std::mutex>& _guard) noexcept : GraduatedLogger(), _logger(std::move(_src._logger))
+		ThreadSafeVectorLogger(ThreadSafeVectorLogger&& _src) : GraduatedLogger(), logger()
 		{
-			/*
-				@note
-				This is used to do cross-thread safe copying. It works by
-				passing in a guard on src.logsMutex which is kept in
-				scope during the various constructor calls.
-			*/
+			std::lock_guard<std::mutex> logsLock(_src.logsMutex);
+			std::lock_guard<std::mutex> loggingLevelLock(_src.loggingLevelMutex);
+
+			this->logger = std::move(_src.logger);
 		};
-		ThreadSafeVectorLogger(ThreadSafeVectorLogger&& _src) noexcept : ThreadSafeVectorLogger(std::move(_src), std::lock_guard<std::mutex>(_src.logsMutex))
-		{};
-		
 		virtual ~ThreadSafeVectorLogger()
 		{};
 
 		// Metadata Methods
-		inline size_t size() const override
+		inline uint32_t size() const override
 		{
 			std::lock_guard<std::mutex> _guard(logsMutex);
-			return this->_logger.size();
+			return this->logger.size();
 		};
 
 		// Utility Methods
 		inline void clear() override
 		{
 			std::lock_guard<std::mutex> _guard(logsMutex);
-			this->_logger.clear();
+			this->logger.clear();
 		};
 
 		// Internal Logging Methods
 		void _logMessage(std::string&& _msg, std::string&& _fn, uint8_t _messageLevel)
 		{
-			std::lock_guard<std::mutex> _guard(logsMutex);
-			if ((this->_logger.loggingLevel & LoggingLevel::LOG_LEVEL_INTERNAL) != 0)
+			// Acquire the mutex locks.
+			std::lock_guard<std::mutex> logsLock(this->logsMutex);
+			std::lock_guard<std::mutex> logLevelLock(this->loggingLevelMutex);
+
+			// Log the message.
+			if ((this->logger.loggingLevel & LoggingLevel::LOG_LEVEL_INTERNAL) != 0)
 			{
-				this->_logger.logs.push_back(LogMessage(std::move(_msg), std::move(_fn), _messageLevel, get_thread_hash()));
+				this->logger.logs.push_back(LogMessage(std::move(_msg), std::move(_fn), _messageLevel, get_thread_hash()));
 			}
-			else if ((this->_logger.loggingLevel & LoggingLevel::LOG_LEVEL_EXPLICIT) != 0)
+			else if ((this->logger.loggingLevel & LoggingLevel::LOG_LEVEL_EXPLICIT) != 0)
 			{
 				std::cout << ("[Message] in " + _fn + "():" + _msg + "[thread " + std::to_string(get_thread_hash()) + "]\n"); // each call to `<<` isn't guaranteed thread-safe.
 			};
 		};
 		void _logMessage(const std::string& _msg, const std::string& _fn, uint8_t _messageLevel)
 		{
-			std::lock_guard<std::mutex> _guard(logsMutex);
-			if ((this->_logger.loggingLevel & LoggingLevel::LOG_LEVEL_INTERNAL) != 0)
+			// Acquire the mutex locks.
+			std::lock_guard<std::mutex> logsLock(this->logsMutex);
+			std::lock_guard<std::mutex> logLevelLock(this->loggingLevelMutex);
+
+			// Log the messages.
+			if ((this->logger.loggingLevel & LoggingLevel::LOG_LEVEL_INTERNAL) != 0)
 			{
-				this->_logger.logs.push_back(LogMessage(_msg, _fn, _messageLevel, get_thread_hash()));
+				this->logger.logs.push_back(LogMessage(_msg, _fn, _messageLevel, get_thread_hash()));
 			}
-			else if ((this->_logger.loggingLevel & LoggingLevel::LOG_LEVEL_EXPLICIT) != 0)
+			else if ((this->logger.loggingLevel & LoggingLevel::LOG_LEVEL_EXPLICIT) != 0)
 			{
 				std::cout << ("[Message] in " + _fn + "():" + _msg + "[thread " + std::to_string(get_thread_hash()) + "]\n"); // each call to `<<` isn't guaranteed thread-safe.
 			};
@@ -1716,12 +1799,13 @@ namespace lg
 		// Logging Level Methods
 		inline void setLoggingLevel(const uint8_t _level)
 		{
-			std::lock_guard<std::mutex> _guard(loggingLevelMutex);
-			this->_logger.setLoggingLevel(_level);
+			std::lock_guard<std::mutex> lock(loggingLevelMutex);
+			this->logger.setLoggingLevel(_level);
 		};
 		inline uint8_t getLoggingLevel() const
 		{
-			return this->_logger.getLoggingLevel();
+			std::lock_guard<std::mutex> lock(loggingLevelMutex);
+			return this->logger.getLoggingLevel();
 		};
 
 		// Logger Mutex Methods
@@ -1734,17 +1818,17 @@ namespace lg
 		inline std::string toCSV(const bool _header = true) const override
 		{
 			std::lock_guard<std::mutex> _guard(logsMutex);
-			return this->_logger.toCSV(_header);
+			return this->logger.toCSV(_header);
 		};
 		inline std::string toJSON() const override
 		{
 			std::lock_guard<std::mutex> _guard(logsMutex);
-			return this->_logger.toJSON();
+			return this->logger.toJSON();
 		};
 		inline std::string toXML() const override
 		{
 			std::lock_guard<std::mutex> _guard(logsMutex);
-			return this->_logger.toXML();
+			return this->logger.toXML();
 		};
 	};
 
@@ -1758,19 +1842,927 @@ namespace lg
 			@placeholder
 		*/
 
-		// @todo
+		/* Elements */
+		LoggingLevel loggingLevel;
+		SingleThreadRingBuffer<LogMessage> logs;
+
+		/* Methods */
+
+		// Constructors & Destructor
+		RingLogger(const uint32_t _size = 16, const uint8_t _level = LoggingLevel::LOG_LEVEL_INTERNAL) : loggingLevel(_level), logs(_size)
+		{};
+		RingLogger(const RingLogger& _src) : loggingLevel(_src.loggingLevel), logs(_src.logs)
+		{};
+		RingLogger(RingLogger&& _src) noexcept : loggingLevel(std::move(_src.loggingLevel)), logs(std::move(_src.logs))
+		{};
+		virtual ~RingLogger()
+		{
+			this->logs.clearFull();
+		};
+
+		// Internal Logging Methods
+		virtual void _logMessage(std::string&& _msg, std::string&& _fn, uint8_t _messageLevel) = 0;
+		virtual void _logMessage(const std::string& _msg, const std::string& _fn, uint8_t _messageLevel) = 0;
+
+		// Message Logging Methods
+		inline void logMessage(std::string&& _msg, std::string&& _fn) override
+		{
+			this->_logMessage(std::move(_msg), std::move(_fn), LogMessage::MESSAGE_LEVEL_MESSAGE);
+		};
+		inline void logMessage(const std::string& _msg, const std::string& _fn) override
+		{
+			this->_logMessage(_msg, _fn, LogMessage::MESSAGE_LEVEL_MESSAGE);
+		};
+
+		// Warning Logging Methods
+		inline void logWarning(std::string&& _msg, std::string&& _fn) override
+		{
+			this->_logMessage(std::move(_msg), std::move(_fn), LogMessage::MESSAGE_LEVEL_WARNING);
+		};
+		inline void logWarning(const std::string& _msg, const std::string& _fn) override
+		{
+			this->_logMessage(_msg, _fn, LogMessage::MESSAGE_LEVEL_WARNING);
+		};
+
+		// Error Logging Methods
+		inline void logError(std::string&& _msg, std::string&& _fn) override
+		{
+			this->_logMessage(std::move(_msg), std::move(_fn), LogMessage::MESSAGE_LEVEL_ERROR);
+		};
+		inline void logError(const std::string& _msg, const std::string& _fn) override
+		{
+			this->_logMessage(_msg, _fn, LogMessage::MESSAGE_LEVEL_ERROR);
+		};
 	};
 	struct SingleThreadRingLogger : RingLogger
 	{
 		/*
 			# Single-Thread Ring Logger (struct)
 		*/
+
+		/* Methods */
+
+		// Constructors & Destructor
+		SingleThreadRingLogger(const uint32_t _size = 16, const uint8_t _level = LoggingLevel::LOG_LEVEL_INTERNAL) : RingLogger(_size, _level)
+		{};
+		SingleThreadRingLogger(const SingleThreadRingLogger& _src) : RingLogger(_src)
+		{};
+		SingleThreadRingLogger(SingleThreadRingLogger&& _src) noexcept : RingLogger(std::move(_src))
+		{};
+		virtual ~SingleThreadRingLogger()
+		{};
+
+		// Assignment Operators
+		inline SingleThreadRingLogger& operator=(const SingleThreadRingLogger& _src)
+		{
+			this->loggingLevel = _src.loggingLevel;
+			this->logs = _src.logs;
+
+			return (*this);
+		};
+		inline SingleThreadRingLogger& operator=(SingleThreadRingLogger&& _src) noexcept
+		{
+			if (this == &_src)
+			{
+				return (*this);
+			};
+
+			this->loggingLevel = std::move(_src.loggingLevel);
+			this->logs = std::move(_src.logs);
+
+			_src.loggingLevel.value = LoggingLevel::LOG_LEVEL_INVALID;
+			_src.logs.clearFull();
+
+			return (*this);
+		};
+
+		// Metadata Methods
+		inline uint32_t size() const override
+		{
+			return this->logs.size();
+		};
+
+		// Utility Methods
+		inline void clear() override
+		{
+			this->logs.clear();
+		};
+
+		// Internal Message Logging Methods
+		inline virtual  void _logMessage(std::string&& _msg, std::string&& _fn, uint8_t _messageLevel) override
+		{
+			if ((loggingLevel & LoggingLevel::LOG_LEVEL_INTERNAL) != 0)
+			{
+				this->logs.pushBack(LogMessage(std::move(_msg), std::move(_fn), _messageLevel));
+			}
+			else if ((loggingLevel & LoggingLevel::LOG_LEVEL_EXPLICIT) != 0)
+			{
+				std::cout << "[Message] in " << _fn << "():" << _msg << "\n";
+			};
+		};
+		inline virtual  void _logMessage(const std::string& _msg, const std::string& _fn, uint8_t _messageLevel) override
+		{
+			if ((loggingLevel & LoggingLevel::LOG_LEVEL_INTERNAL) != 0)
+			{
+				this->logs.pushBack(LogMessage(_msg, _fn, _messageLevel));
+			}
+			else if ((loggingLevel & LoggingLevel::LOG_LEVEL_EXPLICIT) != 0)
+			{
+				std::cout << "[Message] in " << _fn << "():" << _msg << "\n";
+			};
+		};
+
+		// Logging Level Methods
+		inline void setLoggingLevel(const uint8_t _level) override
+		{
+			loggingLevel = _level;
+		};
+		inline uint8_t getLoggingLevel() const override
+		{
+			return loggingLevel.value;
+		};
+
+		// Serialization Methods
+		inline std::string toCSV(const bool header = true) const override
+		{
+			std::string csv = (header) ? "level, message, functionName, threadHash\n" : "";
+			for (uint32_t i = 0; i < this->logs.size(); i++)
+			{
+				csv += this->logs[i].toCSV();
+			};
+			return csv;
+		};
+		inline std::string toJSON() const override
+		{
+			std::string json = "[";
+			for (uint32_t i = 0; i < this->logs.size(); i++)
+			{
+				json += this->logs[i].toJSON();
+
+				if ((i + 1) < this->logs.size())
+				{
+					json += ",";
+				};
+			};
+			json += ']';
+			return json;
+		};
+		inline std::string toXML() const override
+		{
+			std::string xml = "<Logs>";
+			for (uint32_t i = 0; i < this->logs.size(); i++)
+			{
+				xml += this->logs[i].toXML();
+			};
+			xml += "</Logs>";
+			return xml;
+		};
 	};
 	struct ThreadSafeRingLogger : GraduatedLogger
 	{
 		/*
 			# Thread-Safe Ring Logger (struct)
+
+			## About
+			@placeholder
+
+			## Notes
+			-	In progress structure. Do not use unless you've read this code!
 		*/
+
+		/* Elements */
+		mutable std::mutex logsMutex;			// Controls access to this->logger
+		mutable std::mutex loggingLevelMutex;	// Controls access to this->loggingLevel
+		mutable std::mutex loggerMutex;			// Controls access to this logger
+
+		SingleThreadRingLogger logger;
+
+		/* Methods */
+		
+		// Constructors & Destructor
+		ThreadSafeRingLogger(const uint32_t _size = 16, const uint8_t _level = LoggingLevel::LOG_LEVEL_INTERNAL) : GraduatedLogger(), logger(_size, _level)
+		{};
+		ThreadSafeRingLogger(const ThreadSafeRingLogger& _src) : GraduatedLogger(), logger(0)
+		{
+			std::lock_guard<std::mutex> logsLock(_src.logsMutex);
+			std::lock_guard<std::mutex> loggingLevelLock(_src.loggingLevelMutex);
+
+			this->logger = _src.logger;
+		};
+		ThreadSafeRingLogger(ThreadSafeRingLogger&& _src) : GraduatedLogger(), logger(0)
+		{
+			std::lock_guard<std::mutex> logsLock(_src.logsMutex);
+			std::lock_guard<std::mutex> loggingLevelLock(_src.loggingLevelMutex);
+
+			this->logger = std::move(_src.logger);
+		};
+		virtual ~ThreadSafeRingLogger()
+		{};
+
+		// Metadata Methods
+		inline uint32_t size() const override
+		{
+			std::lock_guard<std::mutex> _guard(logsMutex);
+			return this->logger.size();
+		};
+
+		// Utility Methods
+		inline void clear() override
+		{
+			std::lock_guard<std::mutex> _guard(logsMutex);
+			this->logger.clear();
+		};
+
+		// Internal Logging Methods
+		inline virtual void _logMessage(std::string&& _msg, std::string&& _fn, uint8_t _messageLevel)
+		{
+			// Acquire the mutex locks.
+			std::lock_guard<std::mutex> logsLock(this->logsMutex);
+			std::lock_guard<std::mutex> logLevelLock(this->loggingLevelMutex);
+
+			// Log the message.
+			if ((this->logger.loggingLevel & LoggingLevel::LOG_LEVEL_INTERNAL) != 0)
+			{
+				this->logger.logs.pushBack(LogMessage(std::move(_msg), std::move(_fn), _messageLevel, get_thread_hash()));
+			}
+			else if ((this->logger.loggingLevel & LoggingLevel::LOG_LEVEL_EXPLICIT) != 0)
+			{
+				std::cout << ("[Message] in " + _fn + "():" + _msg + "[thread " + std::to_string(get_thread_hash()) + "]\n"); // each call to `<<` isn't guaranteed thread-safe.
+			};
+		};
+		inline virtual void _logMessage(const std::string& _msg, const std::string& _fn, uint8_t _messageLevel)
+		{
+			// Acquire the mutex locks.
+			std::lock_guard<std::mutex> logsLock(this->logsMutex);
+			std::lock_guard<std::mutex> logLevelLock(this->loggingLevelMutex);
+
+			// Log the message.
+			if ((this->logger.loggingLevel & LoggingLevel::LOG_LEVEL_INTERNAL) != 0)
+			{
+				this->logger.logs.pushBack(LogMessage(_msg, _fn, _messageLevel, get_thread_hash()));
+			}
+			else if ((this->logger.loggingLevel & LoggingLevel::LOG_LEVEL_EXPLICIT) != 0)
+			{
+				std::cout << ("[Message] in " + _fn + "():" + _msg + "[thread " + std::to_string(get_thread_hash()) + "]\n"); // each call to `<<` isn't guaranteed thread-safe.
+			};
+		};
+
+		// Message Logging Methods
+		inline void logMessage(std::string&& _msg, std::string&& _fn) override
+		{
+			this->_logMessage(std::move(_msg), std::move(_fn), LogMessage::MESSAGE_LEVEL_MESSAGE);
+		};
+		inline void logMessage(const std::string& _msg, const std::string& _fn) override
+		{
+			this->_logMessage(_msg, _fn, LogMessage::MESSAGE_LEVEL_MESSAGE);
+		};
+
+		// Warning Logging Methods
+		inline void logWarning(std::string&& _msg, std::string&& _fn) override
+		{
+			this->_logMessage(std::move(_msg), std::move(_fn), LogMessage::MESSAGE_LEVEL_WARNING);
+		};
+		inline void logWarning(const std::string& _msg, const std::string& _fn) override
+		{
+			this->_logMessage(_msg, _fn, LogMessage::MESSAGE_LEVEL_WARNING);
+		};
+
+		// Error Logging Methods
+		inline void logError(std::string&& _msg, std::string&& _fn) override
+		{
+			this->_logMessage(std::move(_msg), std::move(_fn), LogMessage::MESSAGE_LEVEL_ERROR);
+		};
+		inline void logError(const std::string& _msg, const std::string& _fn) override
+		{
+			this->_logMessage(_msg, _fn, LogMessage::MESSAGE_LEVEL_ERROR);
+		};
+	
+		// Logging Level Methods
+		inline void setLoggingLevel(const uint8_t _level)
+		{
+			std::lock_guard<std::mutex> lock(loggingLevelMutex);
+			this->logger.setLoggingLevel(_level);
+		};
+		inline uint8_t getLoggingLevel() const
+		{
+			std::lock_guard<std::mutex> lock(loggingLevelMutex);
+			return this->logger.getLoggingLevel();
+		};
+
+		// Logger Mutex Methods
+		inline std::mutex& getLoggerMutex()
+		{
+			return this->loggerMutex;
+		};
+
+		// Serialization Methods
+		inline std::string toCSV(const bool _header = true) const override
+		{
+			std::lock_guard<std::mutex> _guard(logsMutex);
+			return this->logger.toCSV(_header);
+		};
+		inline std::string toJSON() const override
+		{
+			std::lock_guard<std::mutex> _guard(logsMutex);
+			return this->logger.toJSON();
+		};
+		inline std::string toXML() const override
+		{
+			std::lock_guard<std::mutex> _guard(logsMutex);
+			return this->logger.toXML();
+		};
+	};
+
+	// File Logging Structures
+	template <typename T>
+	struct FileLoggerBase : FileLogger, T
+	{
+		/*
+			# File Logger (interface)
+
+			## About
+			An abstract template implementing the core behavior for a
+			logging structure which writes contents to an on-disk file.
+
+			## Notes
+			-	[Virtual Inheritance] I've explicitly overriden each class from
+				the virtual base-class of `FileLogger` (i.e. `Logger`) herein
+				to stop warnings around method dominance and remove ambiguity
+				around the definition of methods.
+
+			-	The move constructors can except depending on `T` so I've left
+				them without `noexcept` annotations.
+		*/
+
+		/* Elements */
+		std::string filepath;
+
+		/* Static Methods */
+		inline const bool fileExists(const std::string& _path)
+		{
+			struct stat info;
+			if (stat(_path.c_str(), &info) != 0)
+			{
+				return false;
+			};
+
+			#ifdef _WIN32
+			return ((info.st_mode & _S_IFREG) != 0);
+			#else
+			return S_ISREG(info.st_mode);
+			#endif
+		};
+
+		/* Methods */
+
+		// Constructors & Destructor
+		template <typename... Args>
+		FileLoggerBase(const std::string& _filepath = "", Args&&... args) : T(std::forward<Args>(args)...), filepath(_filepath)
+		{};
+		FileLoggerBase(const FileLoggerBase<T>& _src) : T(_src), filepath(_src.getFilepath()) // Calls the method because in multithread classes, they lock filepath.
+		{};
+		FileLoggerBase(FileLoggerBase&& _src) : T(std::move(_src)), filepath(_src.getFilepath())  // Calls the method because in multithread classes, they lock filepath.
+		{};
+		virtual ~FileLoggerBase()
+		{
+			this->filepath.clear();
+		};
+	
+		// Filepath Methods
+		inline virtual void setFilepath(const std::string& _filepath)
+		{
+			this->filepath = _filepath;
+		};
+		inline virtual void setFilepath(std::string&& _filepath)
+		{
+			this->filepath = std::move(_filepath);
+		};
+		inline virtual std::string getFilepath() const
+		{
+			return this->filepath;
+		};
+
+		// File Writing Methods
+		inline virtual int8_t writeToFile(const bool _flushAfterWriting = true) override
+		{
+			// Check if the file exists.
+			const bool _append = fileExists(this->filepath);
+
+			// Populate the data string.
+			std::string data = this->toCSV(!_append);
+
+			// Write to disk.
+			if (file::write(this->filepath, data, _append) != 0)
+			{
+				return -1;
+			};
+
+			// Flush the container.
+			if (_flushAfterWriting)
+			{
+				this->clear();
+			};
+
+			return 0;
+		};
+		
+		inline virtual int8_t writeToFile(const char* _filepath, const bool _flushAfterWriting = true) override
+		{
+			if (_filepath == 0)
+			{
+				return -1;
+			};
+
+			return this->writeToFile(std::string(_filepath), _flushAfterWriting);
+		};
+		inline virtual int8_t writeToFile(const std::string& _filepath, const bool _flushAfterWriting = true) override
+		{
+			// If the filepath isn't empty, update this logger's filepath.
+			if (!_filepath.empty())
+			{
+				this->setFilepath(_filepath);
+			};
+
+			// Write and flush.
+			if (this->writeToFile(_flushAfterWriting) != 0)
+			{
+				return -1;
+			};
+
+			return 0;
+		};
+		inline virtual int8_t writeToFile(std::string&& _filepath, const bool _flushAfterWriting = true) override
+		{
+			// If the filepath isn't empty, update this logger's filepath.
+			if (!_filepath.empty())
+			{
+				this->setFilepath(std::move(_filepath));
+			};
+
+			// Write and flush.
+			if (this->writeToFile(_flushAfterWriting) != 0)
+			{
+				return -1;
+			};
+
+			return 0;
+		};
+
+		// Metadata Methods
+		inline uint32_t size() const override
+		{
+			return T::size();
+		};
+
+		// Utility Methods
+		inline void clear() override
+		{
+			return T::clear();
+		};
+
+		// Message Logging Methods
+		inline void logMessage(std::string&& _msg, std::string&& _fn) override
+		{
+			T::logMessage(std::move(_msg), std::move(_fn));
+		};
+		inline void logMessage(const std::string& _msg, const std::string& _fn) override
+		{
+			T::logMessage(_msg, _fn);
+		};
+
+		// Warning Logging Methods
+		inline void logWarning(std::string&& _msg, std::string&& _fn) override
+		{
+			T::logWarning(std::move(_msg), std::move(_fn));
+		};
+		inline void logWarning(const std::string& _msg, const std::string& _fn) override
+		{
+			T::logWarning(_msg, _fn);
+		};
+
+		// Error Logging Methods
+		inline void logError(std::string&& _msg, std::string&& _fn) override
+		{
+			T::logError(std::move(_msg), std::move(_fn));
+		};
+		inline void logError(const std::string& _msg, const std::string& _fn) override
+		{
+			T::logError(_msg, _fn);
+		};
+
+		// Serialization Methods
+		inline std::string toCSV(const bool _header = true) const override
+		{
+			return T::toCSV(_header);
+		};
+		inline std::string toJSON() const override
+		{
+			return T::toJSON();
+		};
+		inline std::string toXML() const override
+		{
+			return T::toXML();
+		};
+	};
+
+	// Vector Based File Logging Structures
+	struct SingleThreadVectorFileLogger : FileLoggerBase<SingleThreadVectorLogger>
+	{
+		/*
+			# Single-Thread Vector File Logger (interface)
+
+			## About
+			A single-thread std::vector based logging structure which can write
+			to an on-disk file.
+
+			## Notes
+			-	The class inheritance here became a tad bit labyrinthine.
+		*/
+
+		/* Methods */
+
+		// Constructors & Destructor
+		SingleThreadVectorFileLogger(const std::string& _filepath = "", const uint8_t _level = LoggingLevel::LOG_LEVEL_INTERNAL) : FileLoggerBase<SingleThreadVectorLogger>(_filepath, _level)
+		{};
+		SingleThreadVectorFileLogger(const SingleThreadVectorFileLogger& _src) : FileLoggerBase<SingleThreadVectorLogger>(_src)
+		{};
+		SingleThreadVectorFileLogger(SingleThreadVectorFileLogger&& _src) noexcept : FileLoggerBase<SingleThreadVectorLogger>(std::move(_src))
+		{};
+		virtual ~SingleThreadVectorFileLogger()
+		{};
+	};
+	struct ThreadSafeVectorFileLogger : FileLoggerBase<ThreadSafeVectorLogger>
+	{
+		/*
+			# Thread-Safe Vector File Logger (interface)
+
+			## About
+			A thread-safe std::vector based logging structure, which can write
+			data to an on-disk file. Employs mutexes for multithreading safe
+			logging. Derive from this class if you want to implement thread
+			safe logging.
+		*/
+
+		/* Elements */
+		mutable std::mutex filepathMutex;
+
+		/* Methods */
+
+		// Constructors & Destructor
+		ThreadSafeVectorFileLogger(const std::string& _filepath = "", const uint8_t _level = LoggingLevel::LOG_LEVEL_INTERNAL) : FileLoggerBase<ThreadSafeVectorLogger>(_filepath, _level)
+		{};
+		ThreadSafeVectorFileLogger(const ThreadSafeVectorFileLogger& _src) : FileLoggerBase<ThreadSafeVectorLogger>(_src)
+		{};
+		ThreadSafeVectorFileLogger(ThreadSafeVectorFileLogger&& _src) : FileLoggerBase<ThreadSafeVectorLogger>(std::move(_src))
+		{};
+		virtual ~ThreadSafeVectorFileLogger()
+		{};
+
+		// Mutex Methods
+		inline std::mutex& getFilepathMutex()
+		{
+			return filepathMutex;
+		};
+
+		// Filepath Methods
+		inline void setFilepath(const std::string& _filepath) override
+		{
+			std::lock_guard<std::mutex> lock(this->filepathMutex);
+			this->filepath = _filepath;
+		};
+		inline void setFilepath(std::string&& _filepath) override
+		{
+			std::lock_guard<std::mutex> lock(this->filepathMutex);
+			this->filepath = std::move(_filepath);
+		};
+		inline std::string getFilepath() const override
+		{
+			std::lock_guard<std::mutex> lock(this->filepathMutex);
+			return this->filepath;
+		};
+
+		// File Writing Methods
+		inline virtual int8_t _lockFreeWriteToFile(const bool _flushAfterWriting = true)
+		{
+			// Check if the file exists.
+			const bool _append = fileExists(this->filepath);
+
+			// Populate the data string.
+			std::string data = this->logger.toCSV(!_append);
+
+			// Write to disk.
+			if (file::write(this->filepath, data, _append) != 0)
+			{
+				return -1;
+			};
+
+			// Flush the container.
+			if (_flushAfterWriting)
+			{
+				this->logger.clear();
+			};
+
+			// Success!
+			return 0;
+		};
+		inline virtual int8_t writeToFile(const bool _flushAfterWriting = true)
+		{
+			// Acquire the mutex locks.
+			std::lock_guard<std::mutex> logsLock(this->logsMutex);
+			std::lock_guard<std::mutex> fpLock(this->filepathMutex);
+
+			// Perform the write.
+			return _lockFreeWriteToFile(_flushAfterWriting);
+		};
+
+		inline virtual int8_t writeToFile(const char* _filepath, const bool _flushAfterWriting = true) override
+		{
+			return FileLoggerBase<ThreadSafeVectorLogger>::writeToFile(_filepath, _flushAfterWriting);
+		};
+		inline virtual int8_t writeToFile(const std::string& _filepath, const bool _flushAfterWriting = true)
+		{
+			// Acquire the mutex locks.
+			std::lock_guard<std::mutex> logsLock(this->logsMutex);
+			std::lock_guard<std::mutex> fpLock(this->filepathMutex);
+
+			// If the filepath isn't empty, update this logger's filepath.
+			if (!_filepath.empty())
+			{
+				this->filepath = _filepath;
+			};
+
+			// Write and flush.
+			if (_lockFreeWriteToFile(_flushAfterWriting) != 0)
+			{
+				return -1;
+			};
+
+			// Success!
+			return 0;
+		};
+		inline virtual int8_t writeToFile(std::string&& _filepath, const bool _flushAfterWriting = true)
+		{
+			// Acquire the mutex locks.
+			std::lock_guard<std::mutex> logsLock(this->logsMutex);
+			std::lock_guard<std::mutex> fpLock(this->filepathMutex);
+
+			// If the filepath isn't empty, update this logger's filepath.
+			if (!_filepath.empty())
+			{
+				this->filepath = std::move(_filepath);
+			};
+
+			// Write and flush.
+			if (_lockFreeWriteToFile(_flushAfterWriting) != 0)
+			{
+				return -1;
+			};
+
+			// Success!
+			return 0;
+		};
+	};
+
+	// Ring Buffer Based File Logging Structures
+	struct SingleThreadRingFileLogger : FileLoggerBase<SingleThreadRingLogger>
+	{
+		/*
+			# Single-Thread Ring File Logger (interface)
+
+			## About
+			A single-thread ring buffer based logging structure which can write
+			to an on-disk file.
+
+			## Notes
+			@placeholder
+		*/
+
+		/* Methods */
+
+		// Constructors & Destructor
+		SingleThreadRingFileLogger(const std::string& _filepath = "", const uint32_t _size = 64, const uint8_t _level = LoggingLevel::LOG_LEVEL_INTERNAL) : FileLoggerBase<SingleThreadRingLogger>(_filepath, _size, _level)
+		{};
+		SingleThreadRingFileLogger(const SingleThreadRingFileLogger& _src) : FileLoggerBase<SingleThreadRingLogger>(_src)
+		{};
+		SingleThreadRingFileLogger(SingleThreadRingFileLogger&& _src) noexcept : FileLoggerBase<SingleThreadRingLogger>(std::move(_src))
+		{};
+		virtual ~SingleThreadRingFileLogger()
+		{};
+
+		// Internal Message Logging Methods
+		inline void _logMessage(std::string&& _msg, std::string&& _fn, uint8_t _messageLevel) override
+		{
+			if ((loggingLevel & LoggingLevel::LOG_LEVEL_INTERNAL) != 0)
+			{
+				this->logs.pushBack(LogMessage(std::move(_msg), std::move(_fn), _messageLevel));
+
+				if (this->logs.isFull())
+				{
+					// @todo - Figure out error handling here. Right now it just continues on.
+					this->writeToFile(true);
+				};
+			}
+			else if ((loggingLevel & LoggingLevel::LOG_LEVEL_EXPLICIT) != 0)
+			{
+				std::cout << "[Message] in " << _fn << "():" << _msg << "\n";
+			};
+		};
+		inline void _logMessage(const std::string& _msg, const std::string& _fn, uint8_t _messageLevel) override
+		{
+			if ((loggingLevel & LoggingLevel::LOG_LEVEL_INTERNAL) != 0)
+			{
+				this->logs.pushBack(LogMessage(_msg, _fn, _messageLevel));
+				
+				if (this->logs.isFull())
+				{
+					// @todo - Figure out error handling here. Right now it just continues on.
+					this->writeToFile(true);
+				};
+			}
+			else if ((loggingLevel & LoggingLevel::LOG_LEVEL_EXPLICIT) != 0)
+			{
+				std::cout << "[Message] in " << _fn << "():" << _msg << "\n";
+			};
+		};
+	};
+	struct ThreadSafeRingFileLogger : FileLoggerBase<ThreadSafeRingLogger>
+	{
+		/*
+			# Thread-Safe Ring File Logger (interface)
+
+			## About
+			@placeholder
+
+			## Notes
+			@placeholder
+		*/
+
+		/* Elements */
+		mutable std::mutex filepathMutex;
+
+		/* Methods */
+
+		// Constructors & Destructor
+		ThreadSafeRingFileLogger(const std::string& _filepath = "", const uint32_t _size = 64, const uint8_t _level = LoggingLevel::LOG_LEVEL_INTERNAL) : FileLoggerBase<ThreadSafeRingLogger>(_filepath, _size, _level)
+		{};
+		ThreadSafeRingFileLogger(const ThreadSafeRingFileLogger& _src) : FileLoggerBase<ThreadSafeRingLogger>(_src)
+		{};
+		ThreadSafeRingFileLogger(ThreadSafeRingFileLogger&& _src) : FileLoggerBase<ThreadSafeRingLogger>(std::move(_src))
+		{};
+		virtual ~ThreadSafeRingFileLogger()
+		{};
+
+		// Mutex Methods
+		inline std::mutex& getFilepathMutex()
+		{
+			return filepathMutex;
+		};
+
+		// Filepath Methods
+		inline void setFilepath(const std::string& _filepath) override
+		{
+			std::lock_guard<std::mutex> lock(this->filepathMutex);
+			this->filepath = _filepath;
+		};
+		inline void setFilepath(std::string&& _filepath) override
+		{
+			std::lock_guard<std::mutex> lock(this->filepathMutex);
+			this->filepath = std::move(_filepath);
+		};
+		inline std::string getFilepath() const override
+		{
+			std::lock_guard<std::mutex> lock(this->filepathMutex);
+			return this->filepath;
+		};
+
+		// File Writing Methods
+		inline virtual int8_t _lockFreeWriteToFile(const bool _flushAfterWriting = true)
+		{
+			// Check if the file exists.
+			const bool _append = fileExists(this->filepath);
+
+			// Populate the data string.
+			std::string data = this->logger.toCSV(!_append);
+
+			// Write to disk.
+			if (file::write(this->filepath, data, _append) != 0)
+			{
+				return -1;
+			};
+
+			// Flush the container.
+			if (_flushAfterWriting)
+			{
+				this->logger.clear();
+			};
+
+			// Success!
+			return 0;
+		};
+		inline virtual int8_t writeToFile(const bool _flushAfterWriting = true)
+		{
+			// Acquire the mutex locks.
+			std::lock_guard<std::mutex> logsLock(this->logsMutex);
+			std::lock_guard<std::mutex> fpLock(this->filepathMutex);
+
+			// Perform the write.
+			return _lockFreeWriteToFile(_flushAfterWriting);
+		};
+
+		inline virtual int8_t writeToFile(const char* _filepath, const bool _flushAfterWriting = true) override
+		{
+			return FileLoggerBase<ThreadSafeRingLogger>::writeToFile(_filepath, _flushAfterWriting);
+		};
+		inline virtual int8_t writeToFile(const std::string& _filepath, const bool _flushAfterWriting = true)
+		{
+			// Acquire the mutex locks.
+			std::lock_guard<std::mutex> logsLock(this->logsMutex);
+			std::lock_guard<std::mutex> fpLock(this->filepathMutex);
+
+			// If the filepath isn't empty, update this logger's filepath.
+			if (!_filepath.empty())
+			{
+				this->filepath = _filepath;
+			};
+
+			// Write and flush.
+			if (_lockFreeWriteToFile(_flushAfterWriting) != 0)
+			{
+				return -1;
+			};
+
+			// Success!
+			return 0;
+		};
+		inline virtual int8_t writeToFile(std::string&& _filepath, const bool _flushAfterWriting = true)
+		{
+			// Acquire the mutex locks.
+			std::lock_guard<std::mutex> logsLock(this->logsMutex);
+			std::lock_guard<std::mutex> fpLock(this->filepathMutex);
+
+			// If the filepath isn't empty, update this logger's filepath.
+			if (!_filepath.empty())
+			{
+				this->filepath = std::move(_filepath);
+			};
+
+			// Write and flush.
+			if (_lockFreeWriteToFile(_flushAfterWriting) != 0)
+			{
+				return -1;
+			};
+
+			// Success!
+			return 0;
+		};
+
+		// Internal Logging Methods
+		void _logMessage(std::string&& _msg, std::string&& _fn, uint8_t _messageLevel) override
+		{
+			// Acquire the mutex locks.
+			std::lock_guard<std::mutex> logsLock(this->logsMutex);
+			std::lock_guard<std::mutex> logLevelLock(this->loggingLevelMutex);
+			std::lock_guard<std::mutex> fpLock(this->filepathMutex);
+
+			// Log the messages.
+			if ((this->logger.loggingLevel & LoggingLevel::LOG_LEVEL_INTERNAL) != 0)
+			{
+				this->logger.logs.pushBack(LogMessage(std::move(_msg), std::move(_fn), _messageLevel, get_thread_hash()));
+				
+				if (this->logger.logs.isFull())
+				{
+					// @todo - Figure out error handling here. Right now it just continues on.
+					this->_lockFreeWriteToFile(true);
+				};
+			}
+			else if ((this->logger.loggingLevel & LoggingLevel::LOG_LEVEL_EXPLICIT) != 0)
+			{
+				std::cout << ("[Message] in " + _fn + "():" + _msg + "[thread " + std::to_string(get_thread_hash()) + "]\n"); // each call to `<<` isn't guaranteed thread-safe.
+			};
+		};
+		void _logMessage(const std::string& _msg, const std::string& _fn, uint8_t _messageLevel) override
+		{
+			// Acquire the mutex locks.
+			std::lock_guard<std::mutex> logsLock(this->logsMutex);
+			std::lock_guard<std::mutex> logLevelLock(this->loggingLevelMutex);
+			std::lock_guard<std::mutex> fpLock(this->filepathMutex);
+
+			// Log the messages.
+			if ((this->logger.loggingLevel & LoggingLevel::LOG_LEVEL_INTERNAL) != 0)
+			{
+				this->logger.logs.pushBack(LogMessage(_msg, _fn, _messageLevel, get_thread_hash()));
+
+				if (this->logger.logs.isFull())
+				{
+					// @todo - Figure out error handling here. Right now it just continues on.
+					this->_lockFreeWriteToFile(true);
+				};
+			}
+			else if ((this->logger.loggingLevel & LoggingLevel::LOG_LEVEL_EXPLICIT) != 0)
+			{
+				std::cout << ("[Message] in " + _fn + "():" + _msg + "[thread " + std::to_string(get_thread_hash()) + "]\n"); // each call to `<<` isn't guaranteed thread-safe.
+			};
+		};
 	};
 
 	// Logging Interface
@@ -1793,7 +2785,7 @@ namespace lg
 		// Constructors & Destructor
 		LoggingInterface(Logger* _log = 0) : log(_log)
 		{};
-		LoggingInterface(LoggingInterface& src) : log(src.log)
+		LoggingInterface(const LoggingInterface& src) : log(src.log)
 		{};
 		virtual ~LoggingInterface()
 		{
@@ -1853,5 +2845,9 @@ namespace lg
 			log->logError(msg, fn);
 		};
 	};
+
+	/* Type Aliases */
+	// @todo
+
 };
 #endif
