@@ -1,0 +1,9 @@
+<Solution>
+  <Configurations>
+    <Platform Name="x64" />
+    <Platform Name="x86" />
+  </Configurations>
+  <Project Path="benchmarks/benchmarks.vcxproj" />
+  <Project Path="dev/dev.vcxproj" />
+  <Project Path="tests/tests.vcxproj" />
+</Solution>
