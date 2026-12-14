@@ -2,7 +2,7 @@
 By Joseph Juma
 
 ## Version
-v1.2.5
+v1.2.7
 
 ## About
 A single-header C++14 compatible logging library.
