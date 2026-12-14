@@ -4,7 +4,7 @@
 	By Joseph Juma
 
 	## Version
-	v1.2.7
+	v1.2.8
 
 	## About
 	A single-header C++14 compatible logging library.
@@ -1096,7 +1096,7 @@ namespace lg
 	// Version Constants
 	static const uint8_t	LOGGING_LIBRARY_VERSION_MAJOR = 1;
 	static const uint8_t	LOGGING_LIBRARY_VERSION_MINOR = 2;
-	static const uint16_t	LOGGING_LIBRARY_VERSION_PATCH = 7;
+	static const uint16_t	LOGGING_LIBRARY_VERSION_PATCH = 8;
 
 	/* Functions */
 
